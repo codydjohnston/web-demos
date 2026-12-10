@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="../favicon.ico">
+<title>1×1 conv: features to joint heatmaps</title>
+<style>
+  body { margin: 0; padding: 1.5rem; font-family: system-ui, sans-serif; color: #222; background: #fff; }
+  .wrap { max-width: 900px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 0.5rem; }
+  .note { font-size: 14px; color: #555; line-height: 1.5; max-width: 70ch; margin: 0 0 1.25rem; }
+  .lbl { font-size: 13px; color: #666; margin: 0 0 6px; }
+  .top { display: grid; grid-template-columns: minmax(160px, 220px) 1fr; gap: 24px; align-items: start; }
+  @media (max-width: 640px) { .top { grid-template-columns: 1fr; } .fmwrap { max-width: 240px; } }
+  .grid { display: grid; gap: 2px; }
+  .fm { grid-template-columns: repeat(8, 1fr); }
+  .cell { aspect-ratio: 1; border: 0; padding: 0; border-radius: 3px; background: #E6F1FB; cursor: pointer; }
+  .cell:hover { filter: brightness(0.92); }
+  .cell:focus-visible { outline: 2px solid #378ADD; outline-offset: 1px; }
+  .sel { outline: 2px solid #222 !important; outline-offset: -1px; }
+  .bars { display: flex; align-items: stretch; gap: 2px; height: 40px; }
+  .bar { flex: 1; display: flex; flex-direction: column; }
+  .half { flex: 1; display: flex; }
+  .half.up { align-items: flex-end; }
+  .half.down { align-items: flex-start; border-top: 1px solid #ddd; }
+  .half div { width: 100%; border-radius: 1px; }
+  .row { display: grid; grid-template-columns: 96px 1fr 56px; align-items: center; gap: 10px; margin: 4px 0; }
+  .row .name { font-size: 14px; }
+  .row .score { font-size: 14px; text-align: right; font-family: ui-monospace, monospace; color: #888; }
+  .row .score.hot { color: #222; font-weight: 600; }
+  .row .bars { height: 26px; }
+  .hms { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin-top: 6px; }
+  @media (max-width: 640px) { .hms { grid-template-columns: repeat(3, 1fr); } }
+  .hm .grid { grid-template-columns: repeat(8, 1fr); gap: 1px; }
+  .hmc { aspect-ratio: 1; border-radius: 1px; }
+  .hm .lbl { margin-bottom: 4px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; color: #555; margin: 1.25rem 0 0; }
+  .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+  section { margin-bottom: 1.5rem; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>1×1 conv: from features to joint heatmaps</h1>
+  <p class="note">The last layer of a heatmap pose model is a 1×1 convolution with one filter per joint. At every position it takes that position's feature vector, computes a weighted sum with each filter, and writes one score per joint. Run over every position, the scores form one heatmap per joint. Click a position to follow the math.</p>
+
+  <section class="top">
+    <div class="fmwrap">
+      <p class="lbl">Feature map in (256 × 64 × 64)</p>
+      <div id="fm" class="grid fm" role="group" aria-label="Feature map positions"></div>
+      <p class="lbl" style="margin-top:6px">Shown as 8 × 8, shaded by feature strength; click a position</p>
+    </div>
+    <div>
+      <p class="lbl">Feature vector at this position (16 of 256 channels shown)</p>
+      <div id="fv" class="bars" aria-hidden="true"></div>
+      <p class="lbl" style="margin-top:16px">6 filters · score = weights · features + bias</p>
+      <div id="filters"></div>
+    </div>
+  </section>
+
+  <section>
+    <p class="lbl">Output: 6 heatmaps (6 × 64 × 64) · selected position outlined</p>
+    <div id="hms" class="hms"></div>
+  </section>
+
+  <div class="legend">
+    <span><span class="sw" style="background:#7F77DD"></span>feature value</span>
+    <span><span class="sw" style="background:#1D9E75"></span>positive weight (evidence for the joint)</span>
+    <span><span class="sw" style="background:#D85A30"></span>negative weight (evidence against)</span>
+    <span><span class="sw" style="background:#EF9F27"></span>heatmap score</span>
+  </div>
+  <p class="note" style="margin-top:1rem">Toy numbers: 8 × 8 instead of 64 × 64, 16 features instead of 256, and hand-built weights so each filter clearly picks out one joint. In a trained model the weights come from training: filter k is only ever compared with joint k's target heatmap, so its weights settle on the feature mix that peaks at that joint.</p>
+</div>
+<script>
+const N = 8, D = 16;
+const J = [["L shoulder",2,3],["L elbow",3,4],["L wrist",5,5],["R shoulder",2,2],["R elbow",4,2],["R wrist",6,1]];
+let seed = 7;
+const rnd = () => { seed = (seed * 9301 + 49297) % 233280; return seed / 233280 * 2 - 1; };
+const W = [];
+J.forEach(() => {
+  let v = Array.from({length: D}, rnd);
+  W.forEach(u => { const d = u.reduce((a, x, i) => a + x * v[i], 0); v = v.map((x, i) => x - d * u[i]); });
+  const n = Math.hypot(...v); W.push(v.map(x => x / n));
+});
+const g = (k, r, c) => Math.exp(-((r - J[k][1]) ** 2 + (c - J[k][2]) ** 2) / 1.2);
+const F = [];
+for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) {
+  const f = Array(D).fill(0);
+  J.forEach((_, k) => W[k].forEach((w, d) => f[d] += g(k, r, c) * w));
+  F.push(f);
+}
+const score = (k, i) => W[k].reduce((a, w, d) => a + w * F[i][d], 0);
+const H = J.map((_, k) => F.map((_, i) => score(k, i)));
+const fMax = Math.max(...F.flat().map(Math.abs));
+const mag = F.map(f => Math.hypot(...f));
+const magMax = Math.max(...mag);
+
+let sel = J[2][1] * N + J[2][2];
+const fm = document.getElementById('fm');
+for (let i = 0; i < N * N; i++) {
+  const b = document.createElement('button');
+  b.className = 'cell';
+  b.style.background = `rgba(127,119,221,${(0.08 + 0.6 * mag[i] / magMax).toFixed(2)})`;
+  b.setAttribute('aria-label', `row ${Math.floor(i / N) + 1}, column ${i % N + 1}`);
+  b.onclick = () => { sel = i; draw(); };
+  fm.appendChild(b);
+}
+
+function bars(v, max, pos, neg) {
+  return v.map(x => {
+    const h = Math.min(1, Math.abs(x) / max) * 100;
+    return `<div class="bar"><div class="half up"><div style="height:${x > 0 ? h : 0}%;background:${pos}"></div></div>` +
+           `<div class="half down"><div style="height:${x < 0 ? h : 0}%;background:${neg}"></div></div></div>`;
+  }).join('');
+}
+
+function draw() {
+  [...fm.children].forEach((e, i) => { e.classList.toggle('sel', i === sel); e.setAttribute('aria-pressed', i === sel); });
+  document.getElementById('fv').innerHTML = bars(F[sel], fMax, '#7F77DD', '#AFA9EC');
+  document.getElementById('filters').innerHTML = J.map((j, k) => {
+    let s = score(k, sel); if (Math.abs(s) < 0.005) s = 0;
+    return `<div class="row"><span class="name">${j[0]}</span><div class="bars" aria-hidden="true">${bars(W[k], 0.6, '#1D9E75', '#D85A30')}</div>` +
+           `<span class="score${s > 0.4 ? ' hot' : ''}">${s.toFixed(2)}</span></div>`;
+  }).join('');
+  document.getElementById('hms').innerHTML = J.map((j, k) => {
+    const mx = Math.max(...H[k]);
+    return `<div class="hm"><p class="lbl">${j[0]}</p><div class="grid">` +
+      H[k].map((v, i) => `<div class="hmc${i === sel ? ' sel' : ''}" style="background:${v > 0.05 ? `rgba(239,159,39,${(v / mx).toFixed(2)})` : '#F1EFE8'}"></div>`).join('') +
+      `</div></div>`;
+  }).join('');
+}
+draw();
+</script>
+</body>
+</html>
